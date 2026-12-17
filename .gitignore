@@ -18,3 +18,9 @@ dataset/data/generated/
 
 # 数据集不随仓库分发：解包 flowpay-dataset-v1.tar.gz 后用 FLOWPAY_DATASET_ROOT 指向它。
 /dataset/
+
+# Local evaluation outputs and dataset archives
+candidates.jsonl
+details.csv
+flowpay-dataset*.zip
+flowpay-dataset*.tar.gz

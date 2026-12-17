@@ -1,111 +1,63 @@
-# FlowPay Agentic RAG 教学项目
+# FlowPay 智能技术支持助手
 
-围绕一家虚构支付公司 FlowPay 的客服场景，分阶段（s1—s4）手写 Agentic RAG：
-从一次检索一次回答，到模型自己决定检索几轮、用哪个工具。
+商户反馈“支付已经成功，为什么我的服务器没收到 Webhook？”时，需要同时查清平台规则、具体订单和回调日志。FlowPay 是面向模拟支付平台的 Agentic RAG 应用，支持规则咨询、故障调查和多轮追问。
 
-## 前置条件
+**技术栈**　Python · FastAPI · Function Calling · PostgreSQL / pgvector · SQLite · React / TypeScript · SSE · Docker Compose
 
-| 需要什么 | 说明 |
+[多源调查](backend/src/flowpay/workflows/s3.py) · [多轮协作](backend/src/flowpay/workflows/s4.py) · [检索实验与复现](experiments/retrieval/) · [部署说明](docs/setup.md)
+
+## 一次 Webhook 排查
+
+1. 用户提供账户、环境和支付编号。助手核实支付状态，查询关联事件。
+2. 根据返回的 `event_id` 查询投递记录，再用 `delivery_id` 查询尝试日志，用 `endpoint_id` 核对端点配置。
+3. 根据实际的响应码和投递状态查阅产品文档，解释是否还会重试。缺少必要条件时，助手通过 `ask_user` 追问。
+
+这是一个可能的查询顺序。每轮模型根据已有结果选择工具，程序检查参数、重复查询和调用次数。
+
+| 关注点 | 实现与代码入口 |
 | --- | --- |
-| Docker Desktop | 数据库、嵌入服务、后端和前端都在容器里跑 |
-| 聊天模型密钥 | 任何 OpenAI 兼容服务都行，默认用 DeepSeek |
-| 教学数据包 | 单独下发的 `flowpay-dataset-v1.zip` 或 `.tar.gz`，不随仓库分发 |
-| 约 8 GB 磁盘 | 镜像约 6.5 GB（其中 ollama 自己占 4.5 GB）、嵌入模型 640 MB、数据包解开后约 160 MB |
+| 调查范围 | [工具与数据源](backend/src/flowpay/core/data_sources/)提供只读访问。S3、S4 提供 2 个文档、4 个业务表和 3 个日志查询工具。 |
+| 条件更正 | [S4 工作流](backend/src/flowpay/workflows/s4.py)在用户切换账户或环境时清理未重新提供的旧编号，基于已提交的检查点恢复调查。 |
+| 重复提交与中断 | [运行管理](backend/src/flowpay/core/execution/)利用会话锁和请求标识处理重复提交。中断后可以显式重跑，外部调用可能再次执行。 |
+| 结果追溯 | [事件日志](backend/src/flowpay/core/event_log/)记录模型与工具调用。[前端轨迹](frontend/src/components/run-trace.tsx)展示执行过程，断线后按序号补读已持久化的事件。 |
 
-本机**不需要**预装 Python、Node 或 Ollama。嵌入模型由 `make up` 自动下载。
+## 离线实验 · 给不同文档留出检索名额
 
-## 快速开始
+相似度排名前十的片段有时来自同一篇文档，导致跨文档问题漏掉另一项依据。实验从前 30 个候选中按排名筛选，每篇优先保留至多 2 段，剩余名额按原始排名回填。两组最终均返回 10 个片段。
 
-```bash
-cp .env.example .env     # 然后填下面两项
-make up                  # 首次视网络而定，主要花在拉 4.5 GB 的 ollama 镜像和 640 MB 的模型
-```
+| 指标 | 原始 Top-10 | 按文档筛选 |
+| --- | ---: | ---: |
+| 96 道测试题的目标文档召回率 | 90/136（66.2%） | **110/136（80.9%）** |
+| 40 道跨文档题中找齐目标文档的比例 | 15/40（37.5%） | **24/40（60.0%）** |
+| 96 道测试题的目标小节召回率 | 60/136（44.1%） | 60/136（44.1%） |
 
-`.env` 里只有两项必填：
+文档覆盖有所增加，但找齐所有目标小节的题数由 35 道降至 32 道。实验保留在独立目录，默认工作流未变更。以上数据仅衡量单次检索，未测量最终回答准确率。
 
-- `FLOWPAY_MODEL_API_KEY`：聊天模型密钥
-- `FLOWPAY_DATASET_ROOT`：数据包位置，填 `.zip` / `.tar.gz` 都行，首次启动自动解开
+### 无需密钥即可验证
 
-跑完打开 <http://127.0.0.1:5173/>，接口在 <http://127.0.0.1:8000/>。
-
-想跑别的阶段：`STAGE=s2 make up`（可选 s1—s4）。
-
-## `make up` 做了什么
-
-每一步都可以重复执行，已经完成的会跳过：
-
-1. 校验 `.env`，把数据包解开成绝对路径交给 compose
-2. 起 PostgreSQL（pgvector）
-3. 导入知识库：100 篇文档、712 个向量，直接从数据包的 dump 恢复，不用自己算
-4. 起 Ollama，并确保嵌入模型 `qwen3-embedding:0.6b` 就位
-5. 核对模型 digest 与 `backend/configs/local.toml` 的 `embedding.revision` 是否一致
-6. 起后端与前端
-
-模型存在 `flowpay_ollama` 这个 docker 卷里，`make down` 不会删，所以只下载一次。
-
-## 为什么必须有嵌入服务
-
-数据包省掉的是**建库**：100 篇文档切成 712 块，每块的向量都算好了。
-
-但用户每提一个问题，这个问题本身也要现场嵌成向量，才能和库里那 712 个向量比相似度。
-这一步没法预先做——没人知道用户会问什么。所以 Ollama 是运行期的必需服务，
-不是可选加速项。
-
-两边的向量必须出自同一个模型才可比。`KnowledgeClient.search` 在嵌入之前会用
-`same_vector_space` 核对集合记录的模型身份（provider / model / revision / base_url /
-dimensions / request_options），对不上直接报错，不会让检索悄悄退化成噪声。
-
-这也是为什么**嵌入服务的端口必须是 11434**：集合里的向量是在该端口建的，
-端口参与向量空间身份比较（主机名不参与，`127.0.0.1`、`host.docker.internal`、
-`ollama` 会被归一成同一个部署）。
-
-## 常用命令
-
-```
-make up        起全栈（BUILD=1 强制重建镜像）
-make down      停容器，数据卷保留
-make logs      跟踪后端与前端日志
-make help      列出全部目标
-```
-
-## 换聊天模型
-
-在 `.env` 里填这两项，留空则用 `backend/configs/local.toml` 的默认值：
+在仓库根目录使用 Python 3.12 运行以下命令。四个合成样例覆盖片段选择、名额回填和文档与小节的计分差异。
 
 ```bash
-FLOWPAY_MODEL_BASE_URL='https://api.openai.com/v1'
-FLOWPAY_MODEL_NAME='gpt-4.1-mini'
+python -m unittest discover -s experiments/retrieval -v
 ```
 
-嵌入模型不要换：数据包里的向量和它绑定，换了就得自己重建整个集合。
+### 运行完整应用
 
-## 宿主机直跑（进阶）
+需要 Docker Compose、Python 3.12、兼容 OpenAI 接口的模型密钥及单独提供的教学数据包。复制 `.env.example` 为 `.env` 并填写 `FLOWPAY_MODEL_API_KEY`、`FLOWPAY_DATASET_ROOT`。数据包和密钥均未随仓库提供。
 
-要改 `backend/src/flowpay/core/` 或者需要断点调试时走这条，否则上面四个命令就够了。
-这条路径需要本机自己装好 uv、Node >= 22.12 和 **Ollama**：
+```powershell
+# Windows PowerShell
+$env:STAGE = "s4"
+python scripts/start.py
+```
 
 ```bash
-make setup SETUP_ARGS=--download-model   # 装依赖、建库，并下载嵌入模型到宿主机
-make run STAGE=s1                        # 后端
-make frontend                            # 前端
+# macOS / Linux
+STAGE=s4 python3 scripts/start.py
 ```
 
-`make setup` 只起 PostgreSQL 容器，嵌入服务用宿主机那个（`127.0.0.1:11434`）。
-`make doctor` 可以只做只读检查，不装东西也不调用聊天模型。
+打开 <http://127.0.0.1:5173/>。实际对话可能产生模型调用费用。更多启动方式见[部署说明](docs/setup.md)。
 
-## 常见问题
+## 项目来源
 
-**提问时报嵌入相关的错**  
-`docker compose ps` 看 ollama 是否在跑，`make logs` 看后端报什么。
-正常情况下 `make up` 已经确保模型就位，不该出现。
-
-**启动时提示 digest 与 revision 不符**  
-上游更新了同名模型标签。新模型和数据包里的向量不在同一空间，不能混用；
-请使用数据包配套的模型版本，不要改 `revision` 绕过检查。
-
-**端口被占**  
-需要 5173、8000、55432 三个端口。Ollama 的 11434 不对外发布，
-不会和你本机已装的 Ollama 冲突。
-
-**想从头再来**  
-`docker compose down -v` 删掉数据卷（知识库和嵌入模型都会没，下次 `make up` 重新准备）。
+基于程序员 Carl 的 [KamaAgenticRAG](https://github.com/youngyangyang04/KamaAgenticRAG/tree/fdeda6b7261cd6e03fbcab930b31f1a780372542)，保留上游代码和 [MIT 许可](LICENSE)。本仓库补充了 Windows 下 Docker 启动脚本的兼容性调整、离线检索对照实验和回归测试。
